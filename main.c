@@ -1,0 +1,291 @@
+// main.c
+#include <stdio.h>
+#include "crypto_core.h"
+#include "entities.h"
+#include "params.h"
+#include "blockchain.h"   // เพิ่มบรรทัดนี้
+
+// ตัวแปร global ไว้ใช้แชร์ข้ามเฟส (ง่ายสำหรับเดโม)
+SmartMeter sms[NUM_METERS];
+FogNode fog;
+ControlCenter cc;
+Chain chain;
+// ===== Phase 1: System Setup =====
+void phase_system_setup() {
+    printf("\n=== Phase 1: System Setup ===\n");
+    setup();
+}
+
+// ===== Phase 2: Registration (IDGen) =====
+void phase_registration() {
+    printf("\n=== Phase 2: Registration (IDGen) ===\n");
+
+    char id_buf[32];
+    for (int i = 0; i < NUM_METERS; i++) {
+        char name[16];
+        // ตั้งชื่อมิเตอร์แบบง่าย ๆ เช่น "SM1", "SM2", ...
+        sprintf(name, "SM%d", i + 1);
+        idgen(name, id_buf, sizeof(id_buf));
+        // ในงานจริง id นี้จะไปผูกกับ blockchain address
+    }
+}
+
+// ===== Phase 3: Key Generation =====
+void phase_key_generation() {
+    printf("\n=== Phase 3: Key Generation ===\n");
+
+    // Key ของ Control Center
+    PublicKey pk_cc;
+    SecretKey sk_cc;
+    keygen(&pk_cc, &sk_cc);
+    cc_init(&cc, &pk_cc, &sk_cc);
+
+    // Key ของ Smart Meter แต่ละตัว
+    for (int i = 0; i < NUM_METERS; i++) {
+        PublicKey pk_sm;
+        SecretKey sk_sm;
+        keygen(&pk_sm, &sk_sm);
+        sm_init(&sms[i], i + 1, &pk_sm, &sk_sm);
+    }
+}
+
+// ===== Phase 4: Data Collection & Aggregation =====
+int phase_data_collection_and_aggregation() {
+    printf("\n=== Phase 4: Data Collection & Aggregation ===\n");
+
+    fog_init(&fog);
+
+    for (int i = 0; i < NUM_METERS; i++) {
+    double value = sm_measure_energy(&sms[i]);
+    Ciphertext ct = sm_encrypt_reading(&sms[i], value, THRESHOLD_KWH);
+    fog_receive(&fog, ct, &sms[i]);
+}
+
+
+
+    int high_count = fog_aggregate(&fog);
+    return high_count;
+}
+
+// ===== Phase 5: Data Reading =====
+void phase_data_reading(int high_count) {
+    printf("\n=== Phase 5: Data Reading ===\n");
+    if (high_count != -1) {
+        cc_decrypt_agg(&cc, high_count);
+    } else {
+        printf("[CC] No data to read.\n");
+    }
+}
+
+// ===== Phase 4–5 (Multi-round Simulation) =====
+void phase_simulation() {
+    printf("\n=== Phase 4-5: Multi-round Simulation over %d time slots ===\n", NUM_TIMESLOTS);
+
+    int total_high = 0;
+
+    for (int t = 0; t < NUM_TIMESLOTS; t++) {
+        printf("\n--- Time slot %d ---\n", t + 1);
+
+        // เปิดบล็อกใหม่สำหรับ slot นี้ (1 บล็อกต่อ 1 slot)
+        chain_new_block(&chain);
+
+        // Phase 4: เก็บข้อมูล + aggregate
+        int high_count = phase_data_collection_and_aggregation();
+
+        // == เพิ่มธุรกรรม FOG_AGG ลงเชน ==
+        Transaction tx1 = {0};
+        tx1.slot   = t + 1;
+        tx1.sm_id  = -1;
+        tx1.type   = TX_FOG_AGG;
+        tx1.value1 = high_count;    // จำนวนมิเตอร์โหลดสูง
+        tx1.value2 = NUM_METERS;    // จำนวนมิเตอร์ทั้งหมด
+        tx1.sig    = 0;             // mock
+        chain_add_tx(&chain, tx1);
+
+        // Phase 5: อ่านผลรวม
+        phase_data_reading(high_count);
+
+        // == เพิ่มธุรกรรม CC_READ ลงเชน ==
+        Transaction tx2 = {0};
+        tx2.slot   = t + 1;
+        tx2.sm_id  = -1;
+        tx2.type   = TX_CC_READ;
+        tx2.value1 = high_count;
+        tx2.value2 = 0;
+        chain_add_tx(&chain, tx2);
+
+        if (high_count > 0) total_high += high_count;
+    }
+
+    double avg_high = (double) total_high / NUM_TIMESLOTS;
+    printf("\n[Summary] Total high-load meters over all slots = %d\n", total_high);
+    printf("[Summary] Average high-load meters per slot   = %.2f\n", avg_high);
+}
+
+
+
+// ===== Phase 6: Data Sharing (ReKeyGen + ReEnc, mock) =====
+void phase_data_sharing() {
+    printf("\n=== Phase 6: Data Sharing (Proxy Re-Encryption, mock) ===\n");
+
+    PublicKey pk_tu;
+    SecretKey sk_tu;
+    keygen(&pk_tu, &sk_tu);
+
+    int re_key;
+    rekeygen(&cc.sk, &pk_tu, &re_key);
+
+    int example_high_count = 2;     // ตัวอย่างค่าที่จะแชร์
+    int c2 = reenc(example_high_count, re_key);
+
+    printf("[TU] (mock) would decrypt re-encrypted value c'=%d\n", c2);
+
+    // == เพิ่มธุรกรรม DATA_SHARE ลงเชน ==
+    Transaction tx = {0};
+    tx.slot   = -1;                 // ไม่ผูก slot ใดเป็นพิเศษ
+    tx.sm_id  = -1;
+    tx.type   = TX_DATA_SHARE;
+    tx.value1 = c2;                 // ค่า re-encrypted
+    tx.value2 = 0;
+    chain_add_tx(&chain, tx);
+}
+
+// คืนค่า high_load_meters ของ slot ที่ระบุ จาก tx type=TX_FOG_AGG ใน blockchain
+// ถ้าไม่เจอ ให้คืน -1
+int get_high_for_slot_from_chain(int slot) {
+    for (int bi = 0; bi < chain.block_count; bi++) {
+        Block *b = &chain.blocks[bi];
+        for (int ti = 0; ti < b->tx_count; ti++) {
+            Transaction *tx = &b->txs[ti];
+            if (tx->slot == slot && tx->type == TX_FOG_AGG) {
+                return tx->value1; // v1 = high_load_meters
+            }
+        }
+    }
+    return -1;
+}
+
+
+// ===== Phase 7: Post-Validation & Payment (mock on blockchain) =====
+void phase_post_validation_payment() {
+    printf("\n=== Phase 7: Post-Validation and Payment (mock) ===\n");
+
+    int valid_slots = 0;
+    int total_high  = 0;
+
+    // วนตรวจทุก time slot ที่เราจำลอง
+    for (int t = 1; t <= NUM_TIMESLOTS; t++) {
+        int fog_ok = 0;
+        int cc_ok  = 0;
+        int high_for_slot = 0;
+
+        // เดินดูทุก block / tx ใน chain
+        for (int bi = 0; bi < chain.block_count; bi++) {
+            Block *b = &chain.blocks[bi];
+            for (int ti = 0; ti < b->tx_count; ti++) {
+                Transaction *tx = &b->txs[ti];
+                if (tx->slot != t) continue;
+
+                if (tx->type == TX_FOG_AGG) {
+                    fog_ok = 1;
+                    high_for_slot = tx->value1; // high_load_meters ใน slot นี้
+                } else if (tx->type == TX_CC_READ) {
+                    cc_ok = 1;
+                }
+            }
+        }
+
+        if (fog_ok && cc_ok) {
+            valid_slots++;
+            total_high += high_for_slot;
+            printf("[PV] slot %d: OK (high_load=%d)\n", t, high_for_slot);
+        } else {
+            printf("[PV] slot %d: INVALID (fog_ok=%d, cc_ok=%d)\n",
+                   t, fog_ok, cc_ok);
+        }
+    }
+
+    // คิด reward แบบง่าย ๆ: 10 token ต่อ 1 valid slot
+    int reward = valid_slots * 10;
+
+    printf("[PV] valid slots = %d / %d\n", valid_slots, NUM_TIMESLOTS);
+    printf("[PV] total high-load (sum over valid slots) = %d\n", total_high);
+    printf("[Payment] reward tokens for CC = %d\n", reward);
+
+    // เพิ่มธุรกรรม POST_VALID ลง blockchain
+    Transaction tx = {0};
+    tx.slot   = 0;            // 0 = result summary ไม่อิง slot เฉพาะ
+    tx.sm_id  = -1;
+    tx.type   = TX_POST_VALID;
+    tx.value1 = valid_slots;  // จำนวน valid slots
+    tx.value2 = reward;       // จำนวน tokens
+    tx.sig    = 0;            // ยังไม่ใช้ลายเซ็นบน tx
+
+    chain_add_tx(&chain, tx);
+}
+
+// ===== Phase 8: Advanced Query (range query บน high-load meters) =====
+void phase_advanced_query() {
+    printf("\n=== Phase 8: Advanced Query (range over high-load meters) ===\n");
+
+    // Query 1: หา slot ที่มี high_load อยู่ในช่วง [min_range, max_range]
+    int min_range = 2;               // ปรับได้ตามที่อยากลอง
+    int max_range = NUM_METERS;      // สูงสุดคือจำนวนมิเตอร์ทั้งหมด
+
+    printf("[Q1] Slots with high-load meters between %d and %d:\n",
+           min_range, max_range);
+
+    int count_slots = 0;
+    for (int t = 1; t <= NUM_TIMESLOTS; t++) {
+        int high = get_high_for_slot_from_chain(t);
+        if (high >= min_range && high <= max_range) {
+            printf("     - slot %d: high_load=%d\n", t, high);
+            count_slots++;
+        }
+    }
+    if (count_slots == 0) {
+        printf("     (no slots in this range)\n");
+    }
+
+    // Query 2: หา slot ที่มี high_load มากที่สุด
+    int best_slot = -1;
+    int best_val  = -1;
+    for (int t = 1; t <= NUM_TIMESLOTS; t++) {
+        int high = get_high_for_slot_from_chain(t);
+        if (high >= 0 && high > best_val) {
+            best_val  = high;
+            best_slot = t;
+        }
+    }
+
+    if (best_slot >= 0) {
+        printf("[Q2] Slot with MAX high-load meters: slot %d (high_load=%d)\n",
+               best_slot, best_val);
+    } else {
+        printf("[Q2] No data to compute max high-load.\n");
+    }
+}
+
+
+
+
+// ===== main() =====
+int main() {
+    printf("=== VC-DCPS C Simplified Demo ===\n");
+
+    phase_system_setup();
+    chain_init(&chain);
+
+    phase_registration();
+    phase_key_generation();
+
+    phase_simulation();               // Phase 4-5
+    phase_data_sharing();             // Phase 6
+    phase_post_validation_payment();  // Phase 7
+    phase_advanced_query();           // Phase 8 (Advanced Query)
+
+    chain_print(&chain);
+    return 0;
+}
+
+
