@@ -1,15 +1,25 @@
 // main.c
 #include <stdio.h>
-#include "crypto_core.h"
-#include "entities.h"
 #include "params.h"
-#include "blockchain.h"   // เพิ่มบรรทัดนี้
+#include "entities.h"
+#include "crypto_core.h"
+#include "blockchain.h"
+#include "timer.h"      
+ 
 
 // ตัวแปร global ไว้ใช้แชร์ข้ามเฟส (ง่ายสำหรับเดโม)
 SmartMeter sms[NUM_METERS];
 FogNode fog;
 ControlCenter cc;
 Chain chain;
+// ... ตัวแปร global เดิม ...
+double T_setup_ms = 0, T_reg_ms = 0, T_key_ms = 0;
+double T_sim_ms = 0, T_share_ms = 0, T_post_ms = 0, T_query_ms = 0;
+
+// จับเวลาในแต่ละ slot (Phase 4,5)
+double slot_phase4_ms[NUM_TIMESLOTS];
+double slot_phase5_ms[NUM_TIMESLOTS];
+
 // ===== Phase 1: System Setup =====
 void phase_system_setup() {
     printf("\n=== Phase 1: System Setup ===\n");
@@ -86,26 +96,28 @@ void phase_simulation() {
     for (int t = 0; t < NUM_TIMESLOTS; t++) {
         printf("\n--- Time slot %d ---\n", t + 1);
 
-        // เปิดบล็อกใหม่สำหรับ slot นี้ (1 บล็อกต่อ 1 slot)
         chain_new_block(&chain);
 
-        // Phase 4: เก็บข้อมูล + aggregate
+        // ---- จับเวลา Phase 4 ----
+        Timer tt4; timer_start(&tt4);
         int high_count = phase_data_collection_and_aggregation();
+        slot_phase4_ms[t] = timer_stop_ms(&tt4);
 
-        // == เพิ่มธุรกรรม FOG_AGG ลงเชน ==
+        // log ลง blockchain (FOG_AGG)
         Transaction tx1 = {0};
         tx1.slot   = t + 1;
         tx1.sm_id  = -1;
         tx1.type   = TX_FOG_AGG;
-        tx1.value1 = high_count;    // จำนวนมิเตอร์โหลดสูง
-        tx1.value2 = NUM_METERS;    // จำนวนมิเตอร์ทั้งหมด
-        tx1.sig    = 0;             // mock
+        tx1.value1 = high_count;
+        tx1.value2 = NUM_METERS;
         chain_add_tx(&chain, tx1);
 
-        // Phase 5: อ่านผลรวม
+        // ---- จับเวลา Phase 5 ----
+        Timer tt5; timer_start(&tt5);
         phase_data_reading(high_count);
+        slot_phase5_ms[t] = timer_stop_ms(&tt5);
 
-        // == เพิ่มธุรกรรม CC_READ ลงเชน ==
+        // log ลง blockchain (CC_READ)
         Transaction tx2 = {0};
         tx2.slot   = t + 1;
         tx2.sm_id  = -1;
@@ -115,6 +127,10 @@ void phase_simulation() {
         chain_add_tx(&chain, tx2);
 
         if (high_count > 0) total_high += high_count;
+
+        // แสดงเวลาต่อ slot แบบอ่านง่าย
+        printf("[Timing] Slot %d: Phase4=%.3f ms, Phase5=%.3f ms\n",
+               t+1, slot_phase4_ms[t], slot_phase5_ms[t]);
     }
 
     double avg_high = (double) total_high / NUM_TIMESLOTS;
@@ -273,18 +289,62 @@ void phase_advanced_query() {
 int main() {
     printf("=== VC-DCPS C Simplified Demo ===\n");
 
+    Timer tt;
+
+    timer_start(&tt);
     phase_system_setup();
+    T_setup_ms = timer_stop_ms(&tt);
+
     chain_init(&chain);
 
+    timer_start(&tt);
     phase_registration();
-    phase_key_generation();
+    T_reg_ms = timer_stop_ms(&tt);
 
-    phase_simulation();               // Phase 4-5
-    phase_data_sharing();             // Phase 6
-    phase_post_validation_payment();  // Phase 7
-    phase_advanced_query();           // Phase 8 (Advanced Query)
+    timer_start(&tt);
+    phase_key_generation();
+    T_key_ms = timer_stop_ms(&tt);
+
+    timer_start(&tt);
+    phase_simulation();              // <- เดี๋ยวเราไปจับ per-slot ข้างในด้วย
+    T_sim_ms = timer_stop_ms(&tt);
+
+    timer_start(&tt);
+    phase_data_sharing();
+    T_share_ms = timer_stop_ms(&tt);
+
+    timer_start(&tt);
+    phase_post_validation_payment();
+    T_post_ms = timer_stop_ms(&tt);
+
+    timer_start(&tt);
+    phase_advanced_query();
+    T_query_ms = timer_stop_ms(&tt);
 
     chain_print(&chain);
+
+    // ---- สรุปเวลารวมแต่ละ Phase ----
+    printf("\n=== Timing Summary (ms) ===\n");
+    printf("Phase 1  Setup:                 %.3f ms\n", T_setup_ms);
+    printf("Phase 2  Registration (IDGen):  %.3f ms\n", T_reg_ms);
+    printf("Phase 3  KeyGen:                %.3f ms\n", T_key_ms);
+    printf("Phase 4-5 Simulation (total):   %.3f ms\n", T_sim_ms);
+    printf("Phase 6  Data Sharing:          %.3f ms\n", T_share_ms);
+    printf("Phase 7  Post-Validation:       %.3f ms\n", T_post_ms);
+    printf("Phase 8  Advanced Query:        %.3f ms\n", T_query_ms);
+
+    // ---- รายงาน per-slot ----
+    double sum4=0, sum5=0;
+    for (int t=0; t<NUM_TIMESLOTS; t++) { sum4 += slot_phase4_ms[t]; sum5 += slot_phase5_ms[t]; }
+    printf("\nPhase 4 per-slot avg: %.3f ms  (min/max: ", (sum4/NUM_TIMESLOTS));
+    double mn4=1e18, mx4=0, mn5=1e18, mx5=0;
+    for (int t=0; t<NUM_TIMESLOTS; t++) { if (slot_phase4_ms[t]<mn4) mn4=slot_phase4_ms[t]; if (slot_phase4_ms[t]>mx4) mx4=slot_phase4_ms[t]; }
+    printf("%.3f / %.3f)\n", mn4, mx4);
+
+    printf("Phase 5 per-slot avg: %.3f ms  (min/max: ", (sum5/NUM_TIMESLOTS));
+    for (int t=0; t<NUM_TIMESLOTS; t++) { if (slot_phase5_ms[t]<mn5) mn5=slot_phase5_ms[t]; if (slot_phase5_ms[t]>mx5) mx5=slot_phase5_ms[t]; }
+    printf("%.3f / %.3f)\n", mn5, mx5);
+
     return 0;
 }
 
